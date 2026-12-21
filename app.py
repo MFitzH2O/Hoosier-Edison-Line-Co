@@ -10,7 +10,6 @@ import os
 from collections import defaultdict
 
 st.set_page_config(page_title="Hoosier Edison Line Co", page_icon="⚡", layout="wide")
-
 st.markdown('<h1 style="color:#1e3a5f;">Hoosier Edison Line Co</h1>', unsafe_allow_html=True)
 st.caption("Upload a work order • Review assembly units • Download Excel for invoicing")
 
@@ -31,54 +30,66 @@ def extract_rushshelby(text):
             (new_units if current == "new" else retired_units).append(entry)
     return new_units, retired_units
 
-def extract_boone_power(text):
+def extract_boone_from_tables(pdf_path):
     construct = defaultdict(int)
     retire = defaultdict(int)
     poles = defaultdict(int)
     wire = defaultdict(int)
 
-    # Stronger patterns for full unit codes
-    unit_pattern = re.compile(
-        r"\b(\d{2,3}'?M-\d|[A-Z]{1,3}-\d{3,4}|[A-Z]\d\.\d+[A-Z]?|HX-\d{3}|F\d\.\d+|G\d\.\d+|H\d\.\d+|E\d\.\d+[A-Z]?)\b",
-        re.I
-    )
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            tables = page.extract_tables()
+            for table in tables:
+                if not table or len(table) < 2:
+                    continue
+                # Look for header row containing key columns
+                header = [str(cell).upper() if cell else "" for cell in table[0]]
+                if not any("HEIGHT" in h or "PRI OH" in h or "WIRE" in h for h in header):
+                    continue
 
-    lines = text.splitlines()
-    for line in lines:
-        line_upper = line.upper()
+                for row in table[1:]:
+                    row = [str(cell).strip() if cell else "" for cell in row]
+                    if not any(row):
+                        continue
 
-        # C / R / E action
-        action = None
-        if re.search(r"\bC\b", line):
-            action = "C"
-        elif re.search(r"\bR\b", line):
-            action = "R"
+                    # Find action (C/R/E) — usually early in the row
+                    action = "C"
+                    for cell in row[:5]:
+                        if cell.upper() in ["C", "R", "E"]:
+                            action = cell.upper()
+                            break
 
-        # Poles (height/class style and 60'M-1 style)
-        for m in re.findall(r"\b(\d{2}'?M-\d|\d{2}/\d)\b", line_upper):
-            poles[m] += 1
+                    # Height / Class / Pole (look for patterns like 60M-1 or 60/3)
+                    for cell in row:
+                        if re.search(r"\d{2}['M]?-\d|\d{2}/\d", cell.upper()):
+                            poles[cell.upper().replace("'", "")] += 1
 
-        # Wire footage (TOTAL WIRE)
-        for footage, wtype in re.findall(r"(\d{2,5})\s*(HX-?\d{3})", line_upper):
-            wire[wtype] += int(footage)
+                    # Pair quantities with following unit cells (simple adjacent logic)
+                    for i, cell in enumerate(row):
+                        if cell.isdigit() and i + 1 < len(row):
+                            qty = int(cell)
+                            unit = row[i + 1].upper().strip()
+                            if re.match(r"[A-Z0-9\-\.']{3,}", unit) and not unit.isdigit():
+                                target = retire if action == "R" else construct
+                                target[unit] += qty
 
-        # Assembly units
-        for unit in unit_pattern.findall(line):
-            unit = unit.upper().replace("'", "")
-            target = construct if action != "R" else retire
-            target[unit] += 1   # text extraction rarely gives clean qty pairing, so count occurrences
+                    # Wire totals (look for HX-xxx and nearby numbers)
+                    for i, cell in enumerate(row):
+                        if re.search(r"HX-?\d{3}", cell.upper()):
+                            wtype = re.search(r"HX-?\d{3}", cell.upper()).group()
+                            # Look for a number in nearby cells (prefer later columns for total)
+                            for j in range(max(0, i-2), min(len(row), i+3)):
+                                if row[j].isdigit() and int(row[j]) > 10:
+                                    wire[wtype] += int(row[j])
+                                    break
 
-    # Build lists
-    new_units = []
-    for u, q in sorted(construct.items()):
-        new_units.append({"Unit": u, "Quantity": q, "Description": ""})
+    new_units = [{"Unit": u, "Quantity": q, "Description": ""} for u, q in sorted(construct.items())]
     for p, q in sorted(poles.items()):
-        new_units.append({"Unit": p, "Quantity": q, "Description": "Pole"})
+        new_units.append({"Unit": p, "Quantity": q, "Description": "Pole height/class"})
     for w, ft in sorted(wire.items()):
-        new_units.append({"Unit": w, "Quantity": ft, "Description": "Wire footage"})
+        new_units.append({"Unit": w, "Quantity": ft, "Description": "Total wire footage"})
 
     retired_units = [{"Unit": u, "Quantity": q, "Description": ""} for u, q in sorted(retire.items())]
-
     return new_units, retired_units
 
 def create_excel(new_df, retired_df):
@@ -100,15 +111,12 @@ def create_excel(new_df, retired_df):
         row += 1
         for _, r in df.iterrows():
             ws.cell(row, 1, str(r.get("Unit", "")))
-            try:
-                ws.cell(row, 2, int(r.get("Quantity", 0)))
-            except:
-                ws.cell(row, 2, r.get("Quantity", 0))
+            ws.cell(row, 2, int(r.get("Quantity", 0)) if str(r.get("Quantity", "")).isdigit() else r.get("Quantity", 0))
             ws.cell(row, 3, str(r.get("Description", "")))
             row += 1
         row += 1
-    ws.column_dimensions["A"].width = 20
-    ws.column_dimensions["B"].width = 12
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 14
     ws.column_dimensions["C"].width = 30
     buf = BytesIO()
     wb.save(buf)
@@ -116,47 +124,39 @@ def create_excel(new_df, retired_df):
     return buf
 
 # UI
-utility = st.selectbox(
-    "1. Select Utility",
-    ["RushShelby", "Boone Power", "NineStar", "Tipmont", "Jasper County REMC", "JCREMC", "WVPA", "Other"]
-)
-
+utility = st.selectbox("1. Select Utility", ["RushShelby", "Boone Power", "NineStar", "Tipmont", "Jasper County REMC", "JCREMC", "WVPA", "Other"])
 uploaded = st.file_uploader("2. Upload Work Order PDF", type="pdf")
 
 if uploaded:
-    with st.spinner("Reading..."):
+    with st.spinner("Processing..."):
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(uploaded.getvalue())
             path = tmp.name
-        text = ""
-        with pdfplumber.open(path) as pdf:
-            for page in pdf.pages:
-                text += (page.extract_text() or "") + "\n"
+
+        if utility == "RushShelby":
+            text = ""
+            with pdfplumber.open(path) as pdf:
+                for page in pdf.pages:
+                    text += (page.extract_text() or "") + "\n"
+            new_u, ret_u = extract_rushshelby(text)
+        else:
+            st.info("Using table-based extraction for this utility.")
+            new_u, ret_u = extract_boone_from_tables(path)
+
         os.unlink(path)
 
-    if utility == "RushShelby":
-        new_u, ret_u = extract_rushshelby(text)
-    else:
-        st.info("Using tabular extraction. Review and edit quantities as needed.")
-        new_u, ret_u = extract_boone_power(text)
-
     if not new_u and not ret_u:
-        st.warning("No units found.")
-        with st.expander("Raw text"):
-            st.text(text[:4000])
+        st.warning("No units found. PDF may be image-only.")
     else:
-        st.success(f"Extracted {len(new_u)} items")
+        st.success(f"Extracted {len(new_u)} new items and {len(ret_u)} retired items.")
         c1, c2 = st.columns(2)
         with c1:
-            st.write("**New / Install**")
+            st.write("**New / Install Units**")
             df_new = st.data_editor(pd.DataFrame(new_u), num_rows="dynamic", use_container_width=True)
         with c2:
-            st.write("**Retired**")
-            df_ret = st.data_editor(
-                pd.DataFrame(ret_u) if ret_u else pd.DataFrame(columns=["Unit","Quantity","Description"]),
-                num_rows="dynamic", use_container_width=True
-            )
+            st.write("**Retired Units**")
+            df_ret = st.data_editor(pd.DataFrame(ret_u) if ret_u else pd.DataFrame(columns=["Unit","Quantity","Description"]), num_rows="dynamic", use_container_width=True)
         if st.button("Download Excel", type="primary"):
-            st.download_button("Download", create_excel(df_new, df_ret), "Assembly_Units.xlsx")
+            st.download_button("Download Excel File", create_excel(df_new, df_ret), "Hoosier_Edison_Units.xlsx")
 else:
-    st.info("Select utility and upload PDF.")
+    st.info("Select a utility and upload a PDF.")
