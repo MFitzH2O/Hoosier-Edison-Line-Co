@@ -7,6 +7,7 @@ import pdfplumber
 import re
 import tempfile
 import os
+from collections import defaultdict
 
 st.set_page_config(
     page_title="Hoosier Edison Line Co",
@@ -38,7 +39,7 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-def extract_units_from_text(text):
+def extract_rushshelby(text):
     new_units = []
     retired_units = []
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -60,6 +61,24 @@ def extract_units_from_text(text):
                 retired_units.append(entry)
     return new_units, retired_units
 
+def extract_tabular_rollup(text):
+    """Basic roll-up for tabular formats (NineStar, Boone Power, etc.)."""
+    unit_counts = defaultdict(int)
+    # Look for common unit-like patterns
+    patterns = [
+        r"\b([A-Z]{1,3}[\-\.]?\d{1,3}[A-Z]?)\b",  # e.g. C1-4, AC-1244, HX-052
+        r"\b(\d{2,3}\s*ACSR)\b",
+        r"\b(PL\d{2}-\d)\b",
+    ]
+    for pattern in patterns:
+        matches = re.findall(pattern, text, re.I)
+        for m in matches:
+            unit = m.upper().strip()
+            if len(unit) > 2:
+                unit_counts[unit] += 1
+    new_units = [{"Unit": u, "Quantity": q, "Description": ""} for u, q in sorted(unit_counts.items())]
+    return new_units, []
+
 def create_excel(new_df, retired_df):
     wb = Workbook()
     ws = wb.active
@@ -75,9 +94,9 @@ def create_excel(new_df, retired_df):
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill(start_color="1E4D7B", end_color="1E4D7B", fill_type="solid")
     for i, row in new_df.iterrows():
-        ws.cell(start_row + 2 + i, 1, row["Unit"])
-        ws.cell(start_row + 2 + i, 2, row["Quantity"])
-        ws.cell(start_row + 2 + i, 3, row["Description"])
+        ws.cell(start_row + 2 + i, 1, row.get("Unit", ""))
+        ws.cell(start_row + 2 + i, 2, row.get("Quantity", 0))
+        ws.cell(start_row + 2 + i, 3, row.get("Description", ""))
     retired_start = start_row + 3 + len(new_df)
     ws.cell(retired_start, 1, "RETIRED UNITS").font = Font(bold=True, size=12)
     for col, header in enumerate(headers, 1):
@@ -85,9 +104,9 @@ def create_excel(new_df, retired_df):
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill(start_color="1E4D7B", end_color="1E4D7B", fill_type="solid")
     for i, row in retired_df.iterrows():
-        ws.cell(retired_start + 2 + i, 1, row["Unit"])
-        ws.cell(retired_start + 2 + i, 2, row["Quantity"])
-        ws.cell(retired_start + 2 + i, 3, row["Description"])
+        ws.cell(retired_start + 2 + i, 1, row.get("Unit", ""))
+        ws.cell(retired_start + 2 + i, 2, row.get("Quantity", 0))
+        ws.cell(retired_start + 2 + i, 3, row.get("Description", ""))
     ws.column_dimensions["A"].width = 18
     ws.column_dimensions["B"].width = 12
     ws.column_dimensions["C"].width = 65
@@ -119,16 +138,22 @@ if uploaded_file is not None:
                     page_text = page.extract_text() or ""
                     text += page_text + "\n"
             os.unlink(tmp_path)
-            new_units, retired_units = extract_units_from_text(text)
-            if not new_units and not retired_units:
-                st.warning("No assembly units were found. Try a different PDF or confirm the utility selection.")
+
+            if packet_type == "RushShelby":
+                new_units, retired_units = extract_rushshelby(text)
             else:
-                st.success(f"Found {len(new_units)} new units and {len(retired_units)} retired units.")
+                st.info(f"Using general roll-up extraction for **{packet_type}**. Results may need review.")
+                new_units, retired_units = extract_tabular_rollup(text)
+
+            if not new_units and not retired_units:
+                st.warning("No assembly units were found. The PDF may be image-based or use an unrecognized format.")
+            else:
+                st.success(f"Found {len(new_units)} units (rolled up).")
                 st.markdown("### 3. Review Units")
                 st.caption("Edit any values directly in the tables if something needs correcting.")
                 col1, col2 = st.columns(2)
                 with col1:
-                    st.markdown("**New Units**")
+                    st.markdown("**New / Install Units**")
                     new_df = pd.DataFrame(new_units) if new_units else pd.DataFrame(columns=["Unit", "Quantity", "Description"])
                     edited_new = st.data_editor(new_df, num_rows="dynamic", use_container_width=True, hide_index=True)
                 with col2:
@@ -145,7 +170,7 @@ if uploaded_file is not None:
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                     )
         except Exception as e:
-            st.error("Something went wrong while reading the file. Please try again or use a different PDF.")
+            st.error("Something went wrong while reading the file. Please try again.")
 else:
     st.info("Select a utility above and upload a work order PDF to get started.")
 
